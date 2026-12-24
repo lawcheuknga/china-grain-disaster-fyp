@@ -1,5 +1,3 @@
-# Replication Package
-
 **Thesis Title:** *The Mitigating Role of Agricultural Infrastructure and Productive Capacity in the Effects of Flood and Drought Exposure on Grain Productivity*  
 **Author:** Law Cheuk Nga (SID: 23232307)  
 **Course:** MATH 4998 Mathematical Science Project I  
