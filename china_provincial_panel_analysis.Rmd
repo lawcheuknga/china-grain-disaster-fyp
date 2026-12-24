@@ -1,0 +1,1171 @@
+---
+title: "The Mitigating Role of Agricultural Infrastructure and Productive Capacity in the Effects of Flood and Drought Exposure on Grain Productivity: Provincial Panel Analysis"
+author: Law Cheuk Nga
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    df_print: paged
+    code_folding: show
+    theme: readable
+params:
+  data_file: china_31provinces_panel_2011_2022_rebuilt.csv
+  output_dir: output
+  winsor_p: 0.01
+  n_boot: 9999
+  n_draw: 1000
+  n_perm: 999
+  k_nn: 4
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 5, dpi = 150)
+set.seed(20261224)
+```
+# Part 1: Load and check the data
+
+```{r load}
+library(tidyverse)
+library(fixest)
+library(spdep)
+library(knitr)
+
+dir.create(params$output_dir, showWarnings = FALSE, recursive = TRUE)
+out <- function(f) file.path(params$output_dir, f)
+
+data <- read.csv(params$data_file, stringsAsFactors = FALSE, check.names = FALSE)
+data$Province <- trimws(as.character(data$Province))
+data <- data %>% arrange(Province, Year)
+
+dim(data)
+cat("Provinces:", n_distinct(data$Province), "| Years:", paste(range(data$Year), collapse = "-"), "\n")
+cat("Duplicate province-year rows:", sum(duplicated(data[c("Province", "Year")])), "\n")
+
+# Strict checks for the panel structure required by the official objective
+stopifnot(n_distinct(data$Province) == 31L)
+stopifnot(n_distinct(data$Year) == 12L)
+stopifnot(min(data$Year) == 2011L, max(data$Year) == 2022L)
+stopifnot(nrow(data) == 372L)
+stopifnot(sum(duplicated(data[c("Province", "Year")])) == 0L)
+
+
+panel_check <- anti_join(expand_grid(Province = unique(data$Province), Year = unique(data$Year)),
+                         distinct(data, Province, Year), by = c("Province", "Year"))
+cat("Missing province-year combinations:", nrow(panel_check), "(0 = balanced)\n")
+
+miss <- data.frame(variable = names(data), n_missing = colSums(is.na(data)))
+kable(miss %>% filter(n_missing > 0), caption = "Variables with missing values")
+
+negatives <- sapply(data %>% select(where(is.numeric)), function(x) sum(x < 0, na.rm = TRUE))
+negatives[negatives > 0]
+
+G     <- n_distinct(data$Province)          # number of clusters
+Tn    <- n_distinct(data$Year)
+tcrit <- qt(.975, G - 1)                    # 2.042 with 31 clusters
+cat("G =", G, " T =", Tn, " critical t (95%, df = G-1) =", round(tcrit, 3), "\n")
+```
+
+# Part 2: Variable construction
+
+```{r construct}
+positive_log <- function(x) ifelse(!is.na(x) & x > 0, log(x), NA_real_)
+
+# check the existing log variable
+cat("Max |ln_yield - log(yield_ha)|:", max(abs(data$ln_yield - positive_log(data$yield_ha)), na.rm = TRUE), "\n")
+
+# The updated CSV supplies all t-1 variables, including the 2010-to-2011 values.
+# Do not recreate or overwrite these columns: doing so would turn the 2011 lags into NA.
+lag_cols <- c("L1_ND_flood", "L1_ND_drought", "L1_irrigation",
+              "L1_AIR", "L1_mach_ha", "L1_fert_ha")
+missing_lag_columns <- setdiff(lag_cols, names(data))
+if (length(missing_lag_columns) > 0) {
+  stop("Required lag columns missing from CSV: ", paste(missing_lag_columns, collapse = ", "))
+}
+
+lag_missing <- sapply(data[lag_cols], function(x) sum(is.na(x)))
+print(lag_missing)
+if (any(lag_missing > 0)) {
+  stop("The supplied lag columns contain missing values. Check the updated CSV before estimating lagged models.")
+}
+
+# Verify that the 2011 lag values are present for all 31 provinces.
+lag_2011_audit <- data %>%
+  filter(Year == 2011) %>%
+  select(Province, Year, all_of(lag_cols)) %>%
+  arrange(Province)
+cat("Number of non-missing 2011 observations in each supplied lag column:\n")
+print(sapply(lag_2011_audit[lag_cols], function(x) sum(!is.na(x))))
+stopifnot(nrow(lag_2011_audit) == 31L)
+stopifnot(all(sapply(lag_2011_audit[lag_cols], function(x) all(!is.na(x)))))
+write.csv(lag_2011_audit, out("Part2_Lag_Validation_2011.csv"), row.names = FALSE)
+
+# Construct exposure variables and centred moderators. Supplied L1_* columns are preserved.
+data <- data %>%
+  mutate(
+    # Exposures in percentage points of grain-sown area
+    flood_exposure       = ND_flood * 100,
+    drought_exposure     = ND_drought * 100,
+    total_exposure_alt   = ND_total * 100,
+    flood_exposure_alt   = ND_flood_rep * 100,
+    drought_exposure_alt = ND_drought_rep * 100,
+    # Lagged disaster exposures: use the supplied CSV values (including 2011)
+    lag_flood_exposure   = L1_ND_flood * 100,
+    lag_drought_exposure = L1_ND_drought * 100,
+    # Centred contemporaneous moderators
+    irrigation_c = irrigation - mean(irrigation, na.rm = TRUE),
+    AIR_c        = AIR - mean(AIR, na.rm = TRUE),
+    # Centred lagged (t-1) infrastructure / capacity / input moderators
+    L1_irr_c     = L1_irrigation - mean(L1_irrigation, na.rm = TRUE),
+    L1_AIR_c     = L1_AIR        - mean(L1_AIR,        na.rm = TRUE),
+    L1_mach_c    = L1_mach_ha    - mean(L1_mach_ha,    na.rm = TRUE),
+    L1_fert_c    = L1_fert_ha    - mean(L1_fert_ha,    na.rm = TRUE)
+  )
+
+# Validate supplied lags against the previous year's values for 2012-2022.
+# The 2011 values are based on 2010 NBS records and cannot be reconstructed
+# from this 2011-2022 panel alone.
+chk <- data %>%
+  group_by(Province) %>% arrange(Year, .by_group = TRUE) %>%
+  mutate(
+    own_lag_flood = lag(ND_flood),
+    own_lag_drought = lag(ND_drought),
+    own_lag_irr   = lag(irrigation),
+    own_lag_air   = lag(AIR),
+    own_lag_mach  = lag(mach_ha),
+    own_lag_fert  = lag(fert_ha)
+  ) %>% ungroup() %>% filter(Year >= 2012)
+
+lag_diff <- c(
+  flood = max(abs(chk$own_lag_flood - chk$L1_ND_flood), na.rm = TRUE),
+  drought = max(abs(chk$own_lag_drought - chk$L1_ND_drought), na.rm = TRUE),
+  irrigation = max(abs(chk$own_lag_irr - chk$L1_irrigation), na.rm = TRUE),
+  AIR = max(abs(chk$own_lag_air - chk$L1_AIR), na.rm = TRUE),
+  machinery = max(abs(chk$own_lag_mach - chk$L1_mach_ha), na.rm = TRUE),
+  fertiliser = max(abs(chk$own_lag_fert - chk$L1_fert_ha), na.rm = TRUE)
+)
+print(lag_diff)
+if (any(lag_diff > 1e-8)) {
+  stop("At least one supplied L1 variable does not match the previous year's value for 2012-2022.")
+}
+
+irr_mean     <- mean(data$irrigation,    na.rm = TRUE)
+air_mean     <- mean(data$AIR,           na.rm = TRUE)
+l1_irr_mean  <- mean(data$L1_irrigation, na.rm = TRUE)
+l1_air_mean  <- mean(data$L1_AIR,        na.rm = TRUE)
+l1_mach_mean <- mean(data$L1_mach_ha,    na.rm = TRUE)
+l1_fert_mean <- mean(data$L1_fert_ha,    na.rm = TRUE)
+
+# model building blocks
+ctrl       <- c("AFS", "ED", "Urb", "PA", "AIR", "fert_ha", "mach_ha")
+ctrl_b     <- c(setdiff(ctrl, "AIR"), "irrigation")            # M4b: AIR is the moderator
+exposures  <- c("flood_exposure", "drought_exposure")
+mk <- function(y, x, controls = ctrl, fe = "Province + Year")
+  as.formula(paste(y, "~", paste(c(x, controls), collapse = " + "), "|", fe))
+
+dict <- c(flood_exposure = "Flood exposure", drought_exposure = "Drought exposure",
+          lag_flood_exposure = "Flood exposure (t-1)", lag_drought_exposure = "Drought exposure (t-1)",
+          flood_exposure_alt = "Flood exposure (alt.)", drought_exposure_alt = "Drought exposure (alt.)",
+          total_exposure_alt = "Total exposure (alt.)", irrigation_c = "Irrigation (centred)",
+          AIR_c = "AIR (centred)", fert_ha = "Fertiliser per ha", mach_ha = "Machinery per ha",
+          L1_AIR = "AIR (t-1)", L1_fert_ha = "Fertiliser per ha (t-1)", L1_mach_ha = "Machinery per ha (t-1)",
+          L1_irr_c = "Irrigation (t-1, centred)", L1_AIR_c = "AIR (t-1, centred)",
+          L1_mach_c = "Machinery (t-1, centred)", L1_fert_c = "Fertiliser (t-1, centred)",
+          Urb = "Urbanisation")
+
+# helpers used throughout --------------------------------------------------------------
+tidy_fe <- function(m, terms = NULL) {
+  ct <- as.data.frame(coeftable(m)); ct$term <- rownames(ct)
+  names(ct)[1:4] <- c("est", "se", "t", "p")
+  ct$lo <- ct$est - tcrit * ct$se; ct$hi <- ct$est + tcrit * ct$se
+  if (!is.null(terms)) ct <- ct[ct$term %in% terms, ]
+  rownames(ct) <- NULL; ct
+}
+used_data <- function(m, d) d[complete.cases(d[, intersect(all.vars(formula(m)), names(d))]), ]
+
+cum_effect <- function(m, a, b) {
+  th <- coef(m)[a] + coef(m)[b]; V <- vcov(m)
+  se <- sqrt(V[a, a] + V[b, b] + 2 * V[a, b]); t <- th / se
+  data.frame(effect = unname(th), se = unname(se), t = unname(t), p = 2 * pt(-abs(t), G - 1),
+             lo = unname(th - tcrit * se), hi = unname(th + tcrit * se))
+}
+joint_wald <- function(m, vars) {
+  b <- coef(m)[vars]; V <- vcov(m)[vars, vars]
+  W <- as.numeric(t(b) %*% solve(V) %*% b); q <- length(vars)
+  data.frame(F = W / q, df1 = q, df2 = G - 1, p = pf(W / q, q, G - 1, lower.tail = FALSE))
+}
+
+# Restricted-null Rademacher wild cluster bootstrap for TWFE feols models
+# Uses fwildclusterboot::boottest when installed, and an exact pure-R restricted-null Rademacher WCR fallback otherwise
+wcr_boot_feols <- function(model, data_df, test_var,
+                           cluster_col = "Province", time_col = "Year",
+                           B = params$n_boot, seed = 20261224) {
+  if (requireNamespace("fwildclusterboot", quietly = TRUE)) {
+    bt <- tryCatch(fwildclusterboot::boottest(model, param = test_var, B = B, clustid = cluster_col),
+                   error = function(e) NULL)
+    if (!is.null(bt)) {
+      return(data.frame(term = test_var, p_boot = unname(bt$p_val), B = B,
+                        method = "fwildclusterboot::boottest (Rademacher)"))
+    }
+  }
+  set.seed(seed)
+  idx   <- obs(model)
+  df    <- data_df[idx, , drop = FALSE]
+  fe_df <- df[, c(cluster_col, time_col)]
+
+  y_raw <- as.numeric(model.matrix(model, type = "lhs"))
+  X_raw <- as.matrix(model.matrix(model, type = "rhs"))
+  y_dm  <- as.numeric(demean(y_raw, fe_df))
+  X_dm  <- as.matrix(demean(X_raw, fe_df))
+
+  cl     <- as.integer(factor(df[[cluster_col]]))
+  yr     <- as.integer(factor(df[[time_col]]))
+  G_cl   <- max(cl)
+  Tn_yr  <- max(yr)
+  is_bal <- (nrow(df) == G_cl * Tn_yr) && all(table(cl, yr) == 1)
+
+  j <- match(test_var, colnames(X_dm))
+  if (is.na(j)) stop("Variable not found in design matrix: ", test_var)
+
+  XtX_inv <- solve(crossprod(X_dm))
+  t_cr <- function(y_vec) {
+    b <- as.numeric(XtX_inv %*% crossprod(X_dm, y_vec))
+    u <- y_vec - as.numeric(X_dm %*% b)
+    S <- rowsum(X_dm * u, cl, reorder = FALSE)
+    V <- XtX_inv %*% crossprod(S) %*% XtX_inv
+    b[j] / sqrt(V[j, j])
+  }
+
+  t_obs  <- t_cr(y_dm)
+  Xr     <- X_dm[, -j, drop = FALSE]
+  br     <- as.numeric(solve(crossprod(Xr)) %*% crossprod(Xr, y_dm))
+  yhat_r <- as.numeric(Xr %*% br)
+  ur     <- y_dm - yhat_r
+
+  t_star <- numeric(B)
+  for (b_idx in seq_len(B)) {
+    w <- sample(c(-1, 1), G_cl, replace = TRUE)
+    y_star_raw <- yhat_r + ur * w[cl]
+    y_star <- if (is_bal) {
+      y_star_raw - ave(y_star_raw, cl) - ave(y_star_raw, yr) + mean(y_star_raw)
+    } else {
+      as.numeric(demean(y_star_raw, fe_df))
+    }
+    t_star[b_idx] <- t_cr(y_star)
+  }
+
+  p_boot <- (sum(abs(t_star) >= abs(t_obs)) + 1) / (B + 1)
+  data.frame(term = test_var, p_boot = p_boot, B = B,
+             method = "Restricted-null Rademacher WCR bootstrap")
+}
+```
+
+# Part 3: Descriptive statistics
+
+## 3.1 Summary table and by region
+
+```{r desc}
+desc_vars <- c("ln_yield", "flood_exposure", "drought_exposure", ctrl, "irrigation", "gdp_pc")
+desc <- data %>%
+  summarise(across(all_of(desc_vars), list(
+    n = ~sum(!is.na(.)), mean = ~mean(., na.rm = TRUE), sd = ~sd(., na.rm = TRUE),
+    min = ~min(., na.rm = TRUE), p25 = ~quantile(., .25, na.rm = TRUE),
+    median = ~median(., na.rm = TRUE), p75 = ~quantile(., .75, na.rm = TRUE),
+    max = ~max(., na.rm = TRUE)), .names = "{.col}__{.fn}")) %>%
+  pivot_longer(everything(), names_to = c("variable", "stat"), names_sep = "__") %>%
+  pivot_wider(names_from = stat, values_from = value)
+kable(desc, digits = 3)
+write.csv(desc, out("Part3_Descriptives.csv"), row.names = FALSE)
+
+kable(data %>% group_by(region) %>%
+        summarise(provinces = n_distinct(Province), across(c(ln_yield, flood_exposure, drought_exposure,
+                  irrigation, fert_ha, mach_ha), ~mean(., na.rm = TRUE))), digits = 3,
+      caption = "Means by region")
+```
+
+## 3.2 Between, within and two-way-within variation
+
+TWFE only uses the **two-way within** variation. A variable with a tiny value in the last column will be estimated imprecisely.
+
+```{r within}
+wv <- c("ln_yield", "flood_exposure", "drought_exposure", ctrl)
+sd_tab <- sapply(wv, function(v) {
+  x <- data[[v]]; pm <- ave(x, data$Province); ym <- ave(x, data$Year)
+  c(overall = sd(x), between = sd(tapply(x, data$Province, mean)),
+    within = sqrt(sum((x - pm)^2) / (length(x) - 1)), twoway_within = sd(x - pm - ym + mean(x)))
+})
+kable(t(sd_tab), digits = 3)
+```
+
+## 3.3 Correlations and VIF
+
+```{r corr}
+cm <- cor(data[, c("ln_yield", exposures, ctrl)], use = "pairwise.complete.obs")
+as.data.frame(as.table(cm)) %>%
+  ggplot(aes(Var1, Var2, fill = Freq)) + geom_tile() +
+  geom_text(aes(label = round(Freq, 2)), size = 3) +
+  scale_fill_gradient2(limits = c(-1, 1), low = "#b2182b", mid = "white", high = "#2166ac") +
+  labs(x = NULL, y = NULL, fill = "r", title = "Correlation matrix") +
+  theme_minimal() + theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+vif_from <- function(X) data.frame(variable = colnames(X), VIF = round(diag(solve(cor(X))), 2))
+X_all <- data[complete.cases(data[, c(exposures, ctrl)]), c(exposures, ctrl)]
+X_dm  <- demean(as.matrix(X_all), data[complete.cases(data[, c(exposures, ctrl)]), c("Province", "Year")])
+kable(left_join(vif_from(as.matrix(X_all)), vif_from(as.matrix(X_dm)), by = "variable",
+                suffix = c("_pooled", "_demeaned")),
+      caption = "VIF: pooled (ignores fixed effects) vs two-way demeaned (what TWFE uses)")
+```
+
+Rule of thumb: report VIF above 5 (strict) or 10. High VIF inflates standard errors but does not bias coefficients.
+
+## 3.4 Trends and province comparison
+
+```{r trends}
+data %>% group_by(Year, region) %>%
+  summarise(across(c(ln_yield, flood_exposure, drought_exposure), mean), .groups = "drop") %>%
+  pivot_longer(c(ln_yield, flood_exposure, drought_exposure)) %>%
+  ggplot(aes(Year, value, colour = region)) + geom_line() + geom_point(size = 1) +
+  facet_wrap(~name, scales = "free_y", ncol = 1) +
+  scale_x_continuous(breaks = 2011:2022) + labs(x = NULL, y = "Regional mean", colour = NULL) +
+  theme_minimal()
+
+ggsave(out("Part3_Trends.png"), width = 9, height = 7)
+```
+
+# Part 4: Baseline model M1 (two-way fixed effects)
+
+$$\ln(Yield_{it})=\beta_1Flood_{it}+\beta_2Drought_{it}+\gamma X_{it}+\alpha_i+\lambda_t+\varepsilon_{it}$$
+
+```{r m1}
+M1 <- feols(mk("ln_yield", exposures), data = data, vcov = ~Province)
+etable(M1, dict = dict, digits = 4, fitstat = ~ n + r2 + wr2)
+cat("Residual df check (balanced):", nobs(M1), "-", length(coef(M1)), "-", G, "-", Tn, "+ 1 =",
+    nobs(M1) - length(coef(M1)) - G - Tn + 1, "\n")
+```
+
+## 4.1 Reading the coefficients (outcome is in logs)
+
+Because `ln_yield` is logged and exposure is in percentage points, a coefficient $\beta$ means: one more percentage point of exposure changes yield by about $100\beta\%$ (exactly $100(e^\beta-1)\%$).
+
+```{r m1-read}
+sd_exp <- sapply(exposures, function(v) sd(data[[v]]))
+eff <- tidy_fe(M1, exposures) %>%
+  mutate(SD_of_exposure = sd_exp[term],
+         pct_per_pp  = 100 * (exp(est) - 1),
+         pct_per_pp_lo = 100 * (exp(lo) - 1), pct_per_pp_hi = 100 * (exp(hi) - 1),
+         pct_per_1SD = 100 * (exp(est * SD_of_exposure) - 1))
+kable(eff, digits = 4, caption = "Baseline effects; CIs use t(G-1)")
+write.csv(eff, out("Part4_M1_effects.csv"), row.names = FALSE)
+```
+
+## 4.2 Wild cluster bootstrap (31 clusters)
+
+With $G = 31$ province clusters, small-cluster $t(G-1)$ critical values adjust degrees of freedom, and the restricted-null Rademacher wild cluster bootstrap checks size directly.
+
+```{r boot}
+boot_m1 <- bind_rows(lapply(exposures, function(p) wcr_boot_feols(M1, data, p))) %>%
+  left_join(tidy_fe(M1, exposures)[, c("term", "est", "se", "p")], by = "term") %>%
+  select(term, est, se, p_cluster_t30 = p, p_boot, B, method)
+kable(boot_m1, digits = 4, caption = "Baseline M1: province-clustered t(30) vs Rademacher wild cluster bootstrap")
+write.csv(boot_m1, out("Part4_M1_Bootstrap.csv"), row.names = FALSE)
+```
+
+# Part 5: Alternative exposure and lagged effects
+
+## 5.1 M2: alternative exposure measures
+
+```{r m2}
+M2       <- feols(mk("ln_yield", c("flood_exposure_alt", "drought_exposure_alt")), data = data, vcov = ~Province)
+M2_total <- feols(mk("ln_yield", "total_exposure_alt"), data = data, vcov = ~Province)
+```
+
+## 5.2 M3 and M3b: lagged exposure
+
+M3 is lag only. M3b includes the **current and lagged** exposure together, which is the cleaner persistence test.
+
+```{r m3}
+M3  <- feols(mk("ln_yield", c("lag_flood_exposure", "lag_drought_exposure")), data = data, vcov = ~Province)
+M3b <- feols(mk("ln_yield", c("flood_exposure", "lag_flood_exposure",
+                              "drought_exposure", "lag_drought_exposure")), data = data, vcov = ~Province)
+
+etable(M1, M2, M2_total, M3, M3b, dict = dict, digits = 4, fitstat = ~ n + wr2,
+       headers = c("Baseline", "Alt. exposure", "Total exposure", "Lag only", "Current + lag"))
+
+kable(rbind(flood_cumulative   = cum_effect(M3b, "flood_exposure",   "lag_flood_exposure"),
+            drought_cumulative = cum_effect(M3b, "drought_exposure", "lag_drought_exposure")),
+      digits = 4, caption = "M3b cumulative effect (current + lag), t(G-1) inference")
+kable(rbind(flood_current_and_lag   = joint_wald(M3b, c("flood_exposure", "lag_flood_exposure")),
+            drought_current_and_lag = joint_wald(M3b, c("drought_exposure", "lag_drought_exposure"))),
+      digits = 4, caption = "Joint Wald tests (H0: current and lag coefficients both zero)")
+
+data.frame(model = c("M1", "M2", "M2_total", "M3", "M3b"),
+           n_obs = c(nobs(M1), nobs(M2), nobs(M2_total), nobs(M3), nobs(M3b))) %>% print()
+```
+
+A significant negative lag means damage lingers into the next year; a positive lag suggests a rebound or measurement artefact. Report the joint test next to the individual t-tests because current and lagged exposure are correlated.
+
+## 5.3 M3c and M3d: lagged agricultural infrastructure and input effects
+
+Agricultural infrastructure and capital capacity take time to install and operate, and contemporaneous agricultural inputs (`AIR`, `mach_ha`, `fert_ha`) could partly respond to within-year weather shocks. Before testing interactions in Part 6, `M3c` replaces contemporaneous agricultural capacity/input controls with their one-year lags (`L1_AIR`, `L1_mach_ha`, `L1_fert_ha`, all built using 2010 values for 2011 so $N = 372$ is preserved), and `M3d` enters both current and lagged capacity/input terms together.
+
+```{r m3-lag-inputs}
+ctrl_lag_inv <- c("AFS", "ED", "Urb", "PA", "L1_AIR", "L1_fert_ha", "L1_mach_ha")
+M3c <- feols(mk("ln_yield", exposures, controls = ctrl_lag_inv), data = data, vcov = ~Province)
+M3d <- feols(mk("ln_yield", exposures, controls = c(ctrl, "L1_AIR", "L1_fert_ha", "L1_mach_ha")),
+             data = data, vcov = ~Province)
+
+etable(M1, M3c, M3d, dict = dict, digits = 4, fitstat = ~ n + wr2,
+       headers = c("Baseline (current inputs)", "Lagged inputs (t-1)", "Current + lagged inputs"))
+
+kable(rbind(
+  M3c_lagged_inputs_joint = joint_wald(M3c, c("L1_AIR", "L1_fert_ha", "L1_mach_ha")),
+  M3d_lagged_inputs_joint = joint_wald(M3d, c("L1_AIR", "L1_fert_ha", "L1_mach_ha"))
+), digits = 4, caption = "Joint Wald test of lagged agricultural capacity/input terms (df2 = G-1)")
+```
+
+# Part 6: Mitigation effects (irrigation and AIR) and marginal effects
+
+## 6.1 Models
+
+```{r m4}
+M4a <- feols(mk("ln_yield", c("flood_exposure*irrigation_c", "drought_exposure*irrigation_c")),
+             data = data, vcov = ~Province)
+M4b <- feols(mk("ln_yield", c("flood_exposure*AIR_c", "drought_exposure*AIR_c"), controls = ctrl_b),
+             data = data, vcov = ~Province)
+etable(M1, M4a, M4b, dict = dict, digits = 4, fitstat = ~ n + wr2,
+       headers = c("Baseline", "Irrigation mitigation", "AIR (adaptive capacity)"))
+```
+
+Because the moderators are centred, the main effect of flood or drought is the effect **at the average irrigation (or AIR) level**, and the interaction coefficient says how that effect changes per extra unit of the moderator.
+
+## 6.2 Marginal effects by delta method (t-based CIs)
+
+$$ME(m)=\beta_1+\beta_3 m,\qquad Var[ME(m)]=V_{11}+m^2V_{33}+2mV_{13}$$
+
+```{r me-fun}
+int_name <- function(b, x, m) {
+  a <- paste(x, m, sep = ":"); a2 <- paste(m, x, sep = ":")
+  if (a %in% names(b)) a else if (a2 %in% names(b)) a2 else stop("interaction term not found: ", a)
+}
+me_at <- function(model, x, m, mvals) {
+  b <- coef(model); V <- vcov(model); xm <- int_name(b, x, m)
+  me <- b[x] + b[xm] * mvals
+  se <- sqrt(V[x, x] + mvals^2 * V[xm, xm] + 2 * mvals * V[x, xm])
+  data.frame(moderator_centred = mvals, ME = unname(me), SE = unname(se), t = unname(me / se),
+             p = 2 * pt(-abs(me / se), G - 1),
+             lo = unname(me - tcrit * se), hi = unname(me + tcrit * se),
+             pct_change_per_pp = 100 * (exp(unname(me)) - 1))
+}
+# break-even and significance boundaries on the centred scale
+me_bounds <- function(model, x, m) {
+  b <- coef(model); V <- vcov(model); xm <- int_name(b, x, m)
+  a <- b[xm]^2 - tcrit^2 * V[xm, xm]
+  bq <- 2 * (b[x] * b[xm] - tcrit^2 * V[x, xm]); cq <- b[x]^2 - tcrit^2 * V[x, x]
+  disc <- bq^2 - 4 * a * cq
+  list(break_even_centred = unname(-b[x] / b[xm]),
+       sig_boundaries_centred = if (disc >= 0 && abs(a) > 1e-14) sort(unname((-bq + c(-1, 1) * sqrt(disc)) / (2 * a))) else NA)
+}
+
+# moderator values: P10, P25, P50, P75, P90 and mean +/- 1 SD of the estimation sample
+mod_levels <- function(model, mod) {
+  v <- used_data(model, data)[[mod]]
+  q <- quantile(v, c(.10, .25, .50, .75, .90), names = FALSE)
+  setNames(c(q, mean(v) - sd(v), mean(v) + sd(v)), c("P10", "P25", "P50", "P75", "P90", "mean-1SD", "mean+1SD"))
+}
+lv_irr <- mod_levels(M4a, "irrigation_c"); lv_air <- mod_levels(M4b, "AIR_c")
+
+me_all <- bind_rows(
+  lapply(exposures, function(x) cbind(model = "M4a irrigation", exposure = x,
+         level = names(lv_irr), me_at(M4a, x, "irrigation_c", unname(lv_irr)),
+         moderator_original = unname(lv_irr) + irr_mean)),
+  lapply(exposures, function(x) cbind(model = "M4b AIR", exposure = x,
+         level = names(lv_air), me_at(M4b, x, "AIR_c", unname(lv_air)),
+         moderator_original = unname(lv_air) + air_mean)))
+kable(me_all, digits = 4)
+write.csv(me_all, out("Part6_Marginal_Effects.csv"), row.names = FALSE)
+
+for (x in exposures) {
+  cat("\nM4a", x, ":"); print(me_bounds(M4a, x, "irrigation_c"))
+  cat("M4b", x, ":"); print(me_bounds(M4b, x, "AIR_c"))
+}
+```
+
+How to read the boundaries: they are on the centred scale (add `irr_mean` or `air_mean` to get the original scale). Report a break-even value only if it lies inside the observed moderator range; otherwise it is an extrapolation. The moderators are not randomly assigned (richer provinces irrigate more), so these are conditional associations, not causal effects of investment.
+
+## 6.3 Plots across the full moderator range
+
+```{r me-plot}
+plot_me <- function(model, x, m, mean_m, xlab) {
+  v <- used_data(model, data)[[m]]
+  grid <- seq(min(v), max(v), length.out = 100)
+  me_at(model, x, m, grid) %>% mutate(moderator = moderator_centred + mean_m) %>%
+    ggplot(aes(moderator, ME)) + geom_ribbon(aes(ymin = lo, ymax = hi), alpha = .2) + geom_line() +
+    geom_hline(yintercept = 0, linetype = 2) +
+    geom_rug(data = data.frame(m = v + mean_m), aes(x = m), inherit.aes = FALSE, sides = "b") +
+    labs(x = xlab, y = "Marginal effect on ln(yield) per pp exposure",
+         title = paste(x, "- 95% CI, t(G-1)"))
+}
+plot_me(M4a, "flood_exposure",   "irrigation_c", irr_mean, "Irrigation")
+plot_me(M4a, "drought_exposure", "irrigation_c", irr_mean, "Irrigation")
+plot_me(M4b, "flood_exposure",   "AIR_c", air_mean, "AIR")
+plot_me(M4b, "drought_exposure", "AIR_c", air_mean, "AIR")
+```
+
+## 6.4 Robustness of the drought x AIR interaction
+
+AIR (`irrigation / crop_sown * 100`) exceeds 100 in 16 observations (Beijing 2018-2020, Tibet in 10 years, Xinjiang in 3 years; max 123.37). In NBS statistical yearbooks, *effective irrigated area* is an infrastructure stock series covering all arable land equipped with water sources and irrigation works (including fallow land and irrigated orchards/pastures in arid or peri-urban provinces), whereas *total crop-sown area* is an annual flow of harvested/sown crop acreage that can be smaller than equipped land where the multiple-cropping index is below 1 or farmland is fallowed. Because ratios above 100 reflect this statistical denominator mismatch rather than >100% physical coverage of sown crops, we keep the raw ratio in the baseline and verify below that dropping `AIR > 100`, dropping the four affected provinces, or capping `AIR` at 100 leaves the interaction unchanged.
+
+```{r air-rob}
+airfit <- function(d) {
+  d <- d %>% mutate(AIR_cc = AIR - mean(AIR), fa = flood_exposure * AIR_cc, da = drought_exposure * AIR_cc)
+  feols(ln_yield ~ flood_exposure + AIR_cc + fa + drought_exposure + da +
+          AFS + ED + Urb + PA + fert_ha + mach_ha + irrigation | Province + Year,
+        data = d, vcov = ~Province)
+}
+air_row <- function(label, d) {
+  m <- airfit(d); ct <- coeftable(m)["da", ]
+  data.frame(variant = label, n = nobs(m), clusters = n_distinct(d$Province),
+             est = unname(ct[1]), se = unname(ct[2]), p = unname(ct[4]))
+}
+air_rob <- bind_rows(
+  air_row("Full sample", data),
+  air_row("Drop observations with AIR > 100", filter(data, AIR <= 100)),
+  air_row("Drop Beijing, Tianjin, Tibet, Xinjiang", filter(data, !Province %in% c("Beijing", "Tianjin", "Tibet", "Xinjiang"))),
+  air_row("AIR capped at 100", mutate(data, AIR = pmin(AIR, 100))))
+kable(air_rob, digits = 6, caption = "Drought x AIR interaction under alternative samples")
+
+lopo_air <- bind_rows(lapply(sort(unique(data$Province)), function(pp) air_row(pp, filter(data, Province != pp))))
+loyo_air <- bind_rows(lapply(sort(unique(data$Year)),     function(yy) air_row(as.character(yy), filter(data, Year != yy))))
+cat("Leave-one-province-out: interaction range", signif(range(lopo_air$est), 3), "| largest p", round(max(lopo_air$p), 4),
+    "| runs with p < .05:", sum(lopo_air$p < .05), "of", nrow(lopo_air), "\n")
+cat("Leave-one-year-out:     interaction range", signif(range(loyo_air$est), 3), "| largest p", round(max(loyo_air$p), 4), "\n")
+```
+
+## 6.5 Agricultural capacity and input intensity as mitigation: machinery and fertiliser
+
+The primary objective is to test whether **agricultural infrastructure, productive capacity, and input intensity** mitigate the adverse effects of flood and drought exposure on agricultural productivity (`ln_yield`). Parts 6.1-6.4 test two irrigation measures (`irrigation` in scale vs `AIR` as coverage intensity); this part adds mechanical capacity (`mach_ha`, agricultural machinery power per hectare) and chemical input intensity (`fert_ha`, effective fertiliser per hectare). Note that these variables measure physical infrastructure, machinery capacity, and input intensity rather than direct financial expenditure (which is controlled via `AFS`). Each moderator is centred, enters the model with both exposures, and is removed from the control list (all other controls stay, including AIR).
+
+```{r invest-models}
+data <- data %>% mutate(mach_c = mach_ha - mean(mach_ha, na.rm = TRUE),
+                        fert_c = fert_ha - mean(fert_ha, na.rm = TRUE))
+mach_mean <- mean(data$mach_ha); fert_mean <- mean(data$fert_ha)
+
+M4c <- feols(mk("ln_yield", c("flood_exposure*mach_c", "drought_exposure*mach_c"),
+                controls = setdiff(ctrl, "mach_ha")), data = data, vcov = ~Province)
+M4d <- feols(mk("ln_yield", c("flood_exposure*fert_c", "drought_exposure*fert_c"),
+                controls = setdiff(ctrl, "fert_ha")), data = data, vcov = ~Province)
+etable(M1, M4c, M4d, dict = c(dict, mach_c = "Machinery (centred)", fert_c = "Fertiliser (centred)"),
+       digits = 4, fitstat = ~ n + wr2, headers = c("Baseline", "Machinery mitigation", "Fertiliser mitigation"))
+
+# joint test that both interactions are zero in each model
+for (nm in c("M4c", "M4d")) {
+  m <- get(nm); mod <- if (nm == "M4c") "mach_c" else "fert_c"
+  cat("\n", nm, "joint test of the two interactions:\n")
+  print(joint_wald(m, c(int_name(coef(m), "flood_exposure", mod), int_name(coef(m), "drought_exposure", mod))))
+}
+```
+
+```{r invest-me}
+lv_mach <- mod_levels(M4c, "mach_c"); lv_fert <- mod_levels(M4d, "fert_c")
+me_inv <- bind_rows(
+  lapply(exposures, function(x) cbind(model = "M4c machinery", exposure = x, level = names(lv_mach),
+         me_at(M4c, x, "mach_c", unname(lv_mach)), moderator_original = unname(lv_mach) + mach_mean)),
+  lapply(exposures, function(x) cbind(model = "M4d fertiliser", exposure = x, level = names(lv_fert),
+         me_at(M4d, x, "fert_c", unname(lv_fert)), moderator_original = unname(lv_fert) + fert_mean)))
+kable(me_inv, digits = 4, caption = "Marginal effects of flood and drought at levels of machinery and fertiliser")
+write.csv(me_inv, out("Part6_Investment_Marginal_Effects.csv"), row.names = FALSE)
+for (x in exposures) { cat("\nM4c", x, ":"); print(me_bounds(M4c, x, "mach_c")) }   # add mach_mean to read on the original scale
+plot_me(M4c, "drought_exposure", "mach_c", mach_mean, "Machinery power per hectare")
+plot_me(M4c, "flood_exposure",   "mach_c", mach_mean, "Machinery power per hectare")
+```
+
+### Is the machinery result robust, and is it separate from AIR?
+
+Machinery and AIR are correlated (r = 0.67 pooled), so the data may not be able to say which one does the mitigating. The horse-race model puts both interactions in one regression.
+
+```{r invest-rob}
+mach_row <- function(d, label) {
+  d  <- d %>% mutate(mach_c = mach_ha - mean(mach_ha, na.rm = TRUE))   # recentre inside the function so a winsorised/filtered mach_ha is actually used
+  m  <- feols(mk("ln_yield", c("flood_exposure*mach_c", "drought_exposure*mach_c"),
+                 controls = setdiff(ctrl, "mach_ha")), data = d, vcov = ~Province)
+  ct <- coeftable(m); nd <- int_name(coef(m), "drought_exposure", "mach_c"); nf <- int_name(coef(m), "flood_exposure", "mach_c")
+  data.frame(variant = label, n = nobs(m), drought_x_mach = ct[nd, 1], p_drought = ct[nd, 4],
+             flood_x_mach = ct[nf, 1], p_flood = ct[nf, 4])
+}
+inv_rob <- bind_rows(
+  mach_row(data, "Full sample"),
+  mach_row(mutate(data, mach_ha = pmin(mach_ha, quantile(mach_ha, .99))), "Machinery winsorised at P99"),
+  mach_row(filter(data, Province != "Tibet"), "Drop Tibet (highest machinery)"))
+kable(inv_rob, digits = 6, caption = "Machinery interactions under alternative samples")
+
+lopo_m <- bind_rows(lapply(sort(unique(data$Province)), function(pp) mach_row(filter(data, Province != pp), pp)))
+loyo_m <- bind_rows(lapply(sort(unique(data$Year)),     function(yy) mach_row(filter(data, Year != yy), as.character(yy))))
+cat("Leave-one-province-out: drought x machinery p max", round(max(lopo_m$p_drought), 4), "| runs p<.05:", sum(lopo_m$p_drought < .05), "of", nrow(lopo_m),
+    "| flood x machinery p max", round(max(lopo_m$p_flood), 3), "| runs p<.05:", sum(lopo_m$p_flood < .05), "of", nrow(lopo_m), "\n")
+cat("Leave-one-year-out:     drought x machinery p max", round(max(loyo_m$p_drought), 4), "| flood x machinery p max", round(max(loyo_m$p_flood), 3), "\n")
+
+# horse race: machinery and AIR interactions together (controls: AFS, ED, Urb, PA, fertiliser, irrigated area)
+M4e <- feols(mk("ln_yield", c("flood_exposure*mach_c", "drought_exposure*mach_c",
+                              "flood_exposure*AIR_c",  "drought_exposure*AIR_c"),
+                controls = c("AFS", "ED", "Urb", "PA", "fert_ha", "irrigation")), data = data, vcov = ~Province)
+etable(M4c, M4b, M4e, dict = dict, digits = 5, fitstat = ~ n + wr2,
+       headers = c("Machinery only", "AIR only", "Both together"), keep = c("[Ff]lood", "[Dd]rought"))
+cat("Correlation machinery vs AIR:", round(cor(data$mach_ha, data$AIR), 2), "\n")
+```
+
+How to read it: if the drought x machinery interaction stays significant when AIR is added but the drought x AIR interaction does not, the data support machinery (or whatever it proxies, such as general agricultural capacity) rather than the irrigation rate alone. Do not claim that either one *causes* the mitigation; they move together across provinces.
+
+## 6.6 Lagged agricultural infrastructure and input interactions ($t-1$ moderators)
+
+Contemporaneous moderators ($Investment_{it}$) could reflect within-season emergency adjustments (e.g., applying extra inputs or pumping water after a drought begins), and infrastructure takes time to generate protective benefits. We therefore estimate lagged moderator models using pre-existing ($t-1$) capacity and inputs:
+
+$$\ln(Yield_{it}) = \beta_1 Flood_{it} + \beta_2 Drought_{it} + \beta_3 Inv_{i,t-1} + \beta_4(Flood_{it}\times Inv_{i,t-1}) + \beta_5(Drought_{it}\times Inv_{i,t-1}) + \gamma X_{it} + \alpha_i + \lambda_t + \varepsilon_{it}$$
+
+All four lagged moderators (`L1_irrigation`, `L1_AIR`, `L1_mach_ha`, and `L1_fert_ha`) include verified 2010 NBS values for the 2011 row and retain all $N = 372$ observations across all five specifications (`M4a_lag`-`M4e_lag`). We also verify that results hold when **all** remaining agricultural input controls on the right-hand side are lagged (`L1_*`) so no contemporaneous agricultural inputs appear in the specification.
+
+```{r lag-invest-models}
+dict_lag <- c(dict, mach_c = "Machinery (centred)", fert_c = "Fertiliser (centred)")
+
+M4a_lag <- feols(mk("ln_yield", c("flood_exposure*L1_irr_c", "drought_exposure*L1_irr_c"),
+                    controls = ctrl), data = data, vcov = ~Province)
+cat("M4a_lag observation count (should be 372):", nobs(M4a_lag), "\n")
+M4b_lag <- feols(mk("ln_yield", c("flood_exposure*L1_AIR_c", "drought_exposure*L1_AIR_c"),
+                    controls = ctrl_b), data = data, vcov = ~Province)
+M4c_lag <- feols(mk("ln_yield", c("flood_exposure*L1_mach_c", "drought_exposure*L1_mach_c"),
+                    controls = setdiff(ctrl, "mach_ha")), data = data, vcov = ~Province)
+M4d_lag <- feols(mk("ln_yield", c("flood_exposure*L1_fert_c", "drought_exposure*L1_fert_c"),
+                    controls = setdiff(ctrl, "fert_ha")), data = data, vcov = ~Province)
+M4e_lag <- feols(mk("ln_yield", c("flood_exposure*L1_mach_c", "drought_exposure*L1_mach_c",
+                                  "flood_exposure*L1_AIR_c",  "drought_exposure*L1_AIR_c"),
+                    controls = c("AFS", "ED", "Urb", "PA", "fert_ha", "irrigation")),
+                 data = data, vcov = ~Province)
+
+lag_model_n <- c(M4a_lag = nobs(M4a_lag), M4b_lag = nobs(M4b_lag),
+                 M4c_lag = nobs(M4c_lag), M4d_lag = nobs(M4d_lag),
+                 M4e_lag = nobs(M4e_lag))
+print(lag_model_n)
+if (any(lag_model_n != 372L)) {
+  stop("A lagged interaction model is not using all 372 observations. Check missing values and model controls.")
+}
+
+etable(M4a_lag, M4b_lag, M4c_lag, M4d_lag, M4e_lag, dict = dict_lag, digits = 5, fitstat = ~ n + wr2,
+       headers = c("Lagged irrigation", "Lagged AIR", "Lagged machinery", "Lagged fertiliser", "Lagged Mach + AIR"))
+
+# Joint Wald tests of the two interaction terms in each lagged moderator model
+lag_jt <- bind_rows(
+  cbind(model = "M4a_lag (Irrigation t-1)", joint_wald(M4a_lag, c(int_name(coef(M4a_lag), "flood_exposure", "L1_irr_c"),
+                                                                  int_name(coef(M4a_lag), "drought_exposure", "L1_irr_c")))),
+  cbind(model = "M4b_lag (AIR t-1)",        joint_wald(M4b_lag, c(int_name(coef(M4b_lag), "flood_exposure", "L1_AIR_c"),
+                                                                  int_name(coef(M4b_lag), "drought_exposure", "L1_AIR_c")))),
+  cbind(model = "M4c_lag (Machinery t-1)",  joint_wald(M4c_lag, c(int_name(coef(M4c_lag), "flood_exposure", "L1_mach_c"),
+                                                                  int_name(coef(M4c_lag), "drought_exposure", "L1_mach_c")))),
+  cbind(model = "M4d_lag (Fertiliser t-1)", joint_wald(M4d_lag, c(int_name(coef(M4d_lag), "flood_exposure", "L1_fert_c"),
+                                                                  int_name(coef(M4d_lag), "drought_exposure", "L1_fert_c"))))
+)
+kable(lag_jt, digits = 4, caption = "Joint Wald test of flood and drought interactions with lagged (t-1) moderators")
+```
+
+### Sensitivity: fully lagged agricultural controls + marginal effects and wild cluster bootstrap
+
+```{r lag-invest-sensitivity}
+base_socio <- c("AFS", "ED", "Urb", "PA")
+M4b_allL1 <- feols(mk("ln_yield", c("flood_exposure*L1_AIR_c",  "drought_exposure*L1_AIR_c"),
+                      controls = c(base_socio, "L1_fert_ha", "L1_mach_ha")), data = data, vcov = ~Province)
+M4c_allL1 <- feols(mk("ln_yield", c("flood_exposure*L1_mach_c", "drought_exposure*L1_mach_c"),
+                      controls = c(base_socio, "L1_AIR",     "L1_fert_ha")), data = data, vcov = ~Province)
+M4d_allL1 <- feols(mk("ln_yield", c("flood_exposure*L1_fert_c", "drought_exposure*L1_fert_c"),
+                      controls = c(base_socio, "L1_AIR",     "L1_mach_ha")), data = data, vcov = ~Province)
+M4e_allL1 <- feols(mk("ln_yield", c("flood_exposure*L1_mach_c", "drought_exposure*L1_mach_c",
+                                    "flood_exposure*L1_AIR_c",  "drought_exposure*L1_AIR_c"),
+                      controls = c(base_socio, "L1_fert_ha")), data = data, vcov = ~Province)
+
+etable(M4b_allL1, M4c_allL1, M4d_allL1, M4e_allL1, dict = dict_lag, digits = 5, fitstat = ~ n + wr2,
+       headers = c("AIR (all L1)", "Machinery (all L1)", "Fertiliser (all L1)", "Mach + AIR (all L1)"),
+       keep = c("[Ff]lood", "[Dd]rought"))
+
+# Marginal effects and thresholds for significant lagged moderators (L1_AIR and L1_mach_ha)
+lv_l1_air  <- mod_levels(M4b_lag, "L1_AIR_c")
+lv_l1_mach <- mod_levels(M4c_lag, "L1_mach_c")
+me_lag_inv <- bind_rows(
+  lapply(exposures, function(x) cbind(model = "M4b_lag (AIR t-1)", exposure = x, level = names(lv_l1_air),
+         me_at(M4b_lag, x, "L1_AIR_c", unname(lv_l1_air)), moderator_original = unname(lv_l1_air) + l1_air_mean)),
+  lapply(exposures, function(x) cbind(model = "M4c_lag (Machinery t-1)", exposure = x, level = names(lv_l1_mach),
+         me_at(M4c_lag, x, "L1_mach_c", unname(lv_l1_mach)), moderator_original = unname(lv_l1_mach) + l1_mach_mean))
+)
+kable(me_lag_inv, digits = 4, caption = "Marginal effects of flood and drought across lagged (t-1) AIR and machinery levels")
+write.csv(me_lag_inv, out("Part6_Lagged_Investment_Marginal_Effects.csv"), row.names = FALSE)
+
+cat("M4b_lag drought break-even AIR (t-1, original % scale):",
+    round(me_bounds(M4b_lag, "drought_exposure", "L1_AIR_c")$break_even_centred + l1_air_mean, 2), "\n")
+cat("M4c_lag drought break-even machinery (t-1, original kW/ha scale):",
+    round(me_bounds(M4c_lag, "drought_exposure", "L1_mach_c")$break_even_centred + l1_mach_mean, 2), "\n")
+
+plot_me(M4b_lag, "drought_exposure", "L1_AIR_c",  l1_air_mean,  "Lagged AIR (t-1, %)")
+plot_me(M4c_lag, "drought_exposure", "L1_mach_c", l1_mach_mean, "Lagged machinery power per hectare (t-1, kW/ha)")
+plot_me(M4c_lag, "flood_exposure",   "L1_mach_c", l1_mach_mean, "Lagged machinery power per hectare (t-1, kW/ha)")
+
+# Side-by-side contemporaneous vs lagged interaction comparison with Wild Cluster Bootstrap p-values
+boot_int_row <- function(model, label, exp_var, mod_var) {
+  term_nm <- int_name(coef(model), exp_var, mod_var)
+  tf      <- tidy_fe(model, term_nm)
+  wb      <- wcr_boot_feols(model, data, term_nm)
+  data.frame(model = label, interaction = paste(exp_var, "x", mod_var),
+             n = nobs(model), est = tf$est, se = tf$se,
+             p_cluster_t30 = tf$p, p_wild_boot = wb$p_boot)
+}
+mit_summary <- bind_rows(
+  boot_int_row(M4a,     "M4a (Irrigation, t)",       "drought_exposure", "irrigation_c"),
+  boot_int_row(M4a_lag, "M4a_lag (Irrigation, t-1)", "drought_exposure", "L1_irr_c"),
+  boot_int_row(M4b,     "M4b (AIR, t)",              "drought_exposure", "AIR_c"),
+  boot_int_row(M4b_lag, "M4b_lag (AIR, t-1)",        "drought_exposure", "L1_AIR_c"),
+  boot_int_row(M4c,     "M4c (Machinery, t)",        "drought_exposure", "mach_c"),
+  boot_int_row(M4c_lag, "M4c_lag (Machinery, t-1)",  "drought_exposure", "L1_mach_c"),
+  boot_int_row(M4c,     "M4c (Machinery, t)",        "flood_exposure",   "mach_c"),
+  boot_int_row(M4c_lag, "M4c_lag (Machinery, t-1)",  "flood_exposure",   "L1_mach_c"),
+  boot_int_row(M4d,     "M4d (Fertiliser, t)",       "drought_exposure", "fert_c"),
+  boot_int_row(M4d_lag, "M4d_lag (Fertiliser, t-1)", "drought_exposure", "L1_fert_c")
+)
+kable(mit_summary, digits = 5,
+      caption = "Contemporaneous (t) vs lagged (t-1) mitigation interactions: t(30) and wild cluster bootstrap p-values")
+write.csv(mit_summary, out("Part6_Contemp_vs_Lagged_Mitigation_Bootstrap.csv"), row.names = FALSE)
+```
+
+## 6.7 Combined dynamic interaction models (current + lagged exposure with lagged capacity interactions)
+
+To connect the lagged disaster persistence specification (`M3b`) with the lagged capacity mitigation models (`M4a_lag`-`M4e_lag`) in a single unified equation, we estimate:
+
+$$\ln(Yield_{it}) = \beta_1 Flood_{it} + \beta_2 Drought_{it} + \beta_3 Flood_{i,t-1} + \beta_4 Drought_{i,t-1} + \beta_5 Inv_{i,t-1} + \beta_6(Flood_{it}\times Inv_{i,t-1}) + \beta_7(Drought_{it}\times Inv_{i,t-1}) + \gamma X_{it} + \alpha_i + \lambda_t + \varepsilon_{it}$$
+
+This tests whether pre-existing ($t-1$) agricultural infrastructure and capacity moderate current-year disaster shocks even after simultaneously controlling for previous-year flood and drought exposure on all $N = 372$ observations.
+
+```{r combined-dynamic-models}
+lag_exps <- c("lag_flood_exposure", "lag_drought_exposure")
+
+M5a_dyn <- feols(mk("ln_yield", c("flood_exposure*L1_irr_c",  "drought_exposure*L1_irr_c",  lag_exps),
+                    controls = ctrl), data = data, vcov = ~Province)
+M5b_dyn <- feols(mk("ln_yield", c("flood_exposure*L1_AIR_c",  "drought_exposure*L1_AIR_c",  lag_exps),
+                    controls = ctrl_b), data = data, vcov = ~Province)
+M5c_dyn <- feols(mk("ln_yield", c("flood_exposure*L1_mach_c", "drought_exposure*L1_mach_c", lag_exps),
+                    controls = setdiff(ctrl, "mach_ha")), data = data, vcov = ~Province)
+M5d_dyn <- feols(mk("ln_yield", c("flood_exposure*L1_fert_c", "drought_exposure*L1_fert_c", lag_exps),
+                    controls = setdiff(ctrl, "fert_ha")), data = data, vcov = ~Province)
+M5e_dyn <- feols(mk("ln_yield", c("flood_exposure*L1_mach_c", "drought_exposure*L1_mach_c",
+                                  "flood_exposure*L1_AIR_c",  "drought_exposure*L1_AIR_c",  lag_exps),
+                    controls = c("AFS", "ED", "Urb", "PA", "fert_ha", "irrigation")),
+                 data = data, vcov = ~Province)
+
+etable(M5a_dyn, M5b_dyn, M5c_dyn, M5d_dyn, M5e_dyn, dict = dict_lag, digits = 5, fitstat = ~ n + wr2,
+       headers = c("Dyn: Irrigation", "Dyn: AIR", "Dyn: Machinery", "Dyn: Fertiliser", "Dyn: Mach + AIR"))
+
+dyn_jt <- bind_rows(
+  cbind(model = "M5a_dyn (Irrigation t-1)", test = "Mitigation interactions = 0",
+        joint_wald(M5a_dyn, c(int_name(coef(M5a_dyn), "flood_exposure", "L1_irr_c"),
+                              int_name(coef(M5a_dyn), "drought_exposure", "L1_irr_c")))),
+  cbind(model = "M5b_dyn (AIR t-1)",        test = "Mitigation interactions = 0",
+        joint_wald(M5b_dyn, c(int_name(coef(M5b_dyn), "flood_exposure", "L1_AIR_c"),
+                              int_name(coef(M5b_dyn), "drought_exposure", "L1_AIR_c")))),
+  cbind(model = "M5b_dyn (AIR t-1)",        test = "Lagged exposures = 0",
+        joint_wald(M5b_dyn, lag_exps)),
+  cbind(model = "M5c_dyn (Machinery t-1)",  test = "Mitigation interactions = 0",
+        joint_wald(M5c_dyn, c(int_name(coef(M5c_dyn), "flood_exposure", "L1_mach_c"),
+                              int_name(coef(M5c_dyn), "drought_exposure", "L1_mach_c")))),
+  cbind(model = "M5c_dyn (Machinery t-1)",  test = "Lagged exposures = 0",
+        joint_wald(M5c_dyn, lag_exps)),
+  cbind(model = "M5d_dyn (Fertiliser t-1)", test = "Mitigation interactions = 0",
+        joint_wald(M5d_dyn, c(int_name(coef(M5d_dyn), "flood_exposure", "L1_fert_c"),
+                              int_name(coef(M5d_dyn), "drought_exposure", "L1_fert_c")))),
+  cbind(model = "M5e_dyn (Machinery + AIR)", test = "Mitigation interactions = 0",
+        joint_wald(M5e_dyn, c(int_name(coef(M5e_dyn), "flood_exposure", "L1_mach_c"),
+                              int_name(coef(M5e_dyn), "drought_exposure", "L1_mach_c"),
+                              int_name(coef(M5e_dyn), "flood_exposure", "L1_AIR_c"),
+                              int_name(coef(M5e_dyn), "drought_exposure", "L1_AIR_c"))))
+)
+kable(dyn_jt, digits = 4, caption = "Combined dynamic models: joint Wald tests of interactions and lagged disaster terms")
+
+dyn_boot <- bind_rows(
+  boot_int_row(M5a_dyn, "M5a_dyn (Irrigation, t-1 + lag exp)", "drought_exposure", "L1_irr_c"),
+  boot_int_row(M5b_dyn, "M5b_dyn (AIR, t-1 + lag exp)",        "drought_exposure", "L1_AIR_c"),
+  boot_int_row(M5c_dyn, "M5c_dyn (Machinery, t-1 + lag exp)",  "drought_exposure", "L1_mach_c"),
+  boot_int_row(M5c_dyn, "M5c_dyn (Machinery, t-1 + lag exp)",  "flood_exposure",   "L1_mach_c"),
+  boot_int_row(M5d_dyn, "M5d_dyn (Fertiliser, t-1 + lag exp)", "drought_exposure", "L1_fert_c"),
+  boot_int_row(M5e_dyn, "M5e_dyn (Machinery + AIR, t-1 + lag exp)", "drought_exposure", "L1_mach_c"),
+  boot_int_row(M5e_dyn, "M5e_dyn (Machinery + AIR, t-1 + lag exp)", "drought_exposure", "L1_AIR_c")
+)
+kable(dyn_boot, digits = 5,
+      caption = "Combined dynamic interaction models: province-clustered t(30) vs Rademacher wild cluster bootstrap p-values")
+write.csv(dyn_boot, out("Part6_Combined_Dynamic_Bootstrap.csv"), row.names = FALSE)
+```
+
+# Part 7: Regional heterogeneity
+
+## 7.1 Sample sizes first
+
+```{r reg-n}
+data$region <- relevel(factor(data$region), ref = "Eastern")
+data$zone   <- relevel(factor(data$zone),   ref = "Main producing")
+kable(data %>% group_by(region) %>% summarise(provinces = n_distinct(Province), obs = n()),
+      caption = "Clusters per region: Northeastern has only 3, Central 6")
+```
+
+With so few clusters, separate regressions with nine controls are descriptive at best. The pooled interaction model below keeps all 31 clusters and is the better basis for formal tests.
+
+## 7.2 Separate regressions (your Part 9) with full and minimal controls
+
+```{r reg-split}
+reg_names <- levels(data$region)
+fit_split <- function(controls) setNames(lapply(reg_names, function(r)
+  feols(mk("ln_yield", exposures, controls), data = filter(data, region == r), vcov = ~Province)), reg_names)
+by_reg_full <- fit_split(ctrl)
+by_reg_min  <- fit_split(c("fert_ha", "mach_ha"))
+etable(by_reg_full, dict = dict, digits = 3, fitstat = ~ n + wr2, title = "Regional models, full controls")
+etable(by_reg_min,  dict = dict, digits = 3, fitstat = ~ n + wr2, title = "Regional models, fertiliser and machinery only")
+
+reg_coefs <- bind_rows(lapply(reg_names, function(r)
+  cbind(Region = r, tidy_fe(by_reg_full[[r]], exposures)))) %>%
+  mutate(df_note = "t critical value uses G-1 of the FULL sample; regional G is much smaller, interpret with care")
+write.csv(reg_coefs, out("Part7_Regional_Coefficients.csv"), row.names = FALSE)
+ggplot(reg_coefs, aes(Region, est, colour = term)) + geom_hline(yintercept = 0, linetype = 2) +
+  geom_pointrange(aes(ymin = lo, ymax = hi), position = position_dodge(.3)) +
+  facet_wrap(~term) + labs(y = "Coefficient on ln(yield)", colour = NULL) + theme_minimal()
+```
+
+## 7.3 Pooled interaction model and joint tests
+
+```{r reg-pooled}
+M9_int <- feols(ln_yield ~ flood_exposure + drought_exposure +
+                  i(region, flood_exposure, ref = "Eastern") + i(region, drought_exposure, ref = "Eastern") +
+                  AFS + ED + Urb + PA + AIR + fert_ha + mach_ha | Province + Year,
+                data = data, vcov = ~Province)
+summary(M9_int)
+reg_terms <- function(m, v) grep(paste0("^region::.*:", v, "$"), names(coef(m)), value = TRUE)
+kable(rbind(flood_slopes_equal   = joint_wald(M9_int, reg_terms(M9_int, "flood_exposure")),
+            drought_slopes_equal = joint_wald(M9_int, reg_terms(M9_int, "drought_exposure"))),
+      digits = 4, caption = "H0: region-specific slopes all equal to Eastern's (F, df2 = G-1)")
+```
+
+## 7.4 Production-zone heterogeneity (13 / 11 / 7 provinces)
+
+```{r zone}
+M9_zone <- feols(ln_yield ~ flood_exposure + drought_exposure +
+                   i(zone, flood_exposure, ref = "Main producing") + i(zone, drought_exposure, ref = "Main producing") +
+                   AFS + ED + Urb + PA + AIR + fert_ha + mach_ha | Province + Year,
+                 data = data, vcov = ~Province)
+zone_terms <- function(m, v) grep(paste0("^zone::.*:", v, "$"), names(coef(m)), value = TRUE)
+kable(rbind(flood_slopes_equal   = joint_wald(M9_zone, zone_terms(M9_zone, "flood_exposure")),
+            drought_slopes_equal = joint_wald(M9_zone, zone_terms(M9_zone, "drought_exposure"))), digits = 4)
+etable(M9_zone, digits = 3, fitstat = ~ n + wr2)
+```
+
+Multiple testing: run 2 exposures x several groupings; either say p-values are uncorrected or apply `p.adjust(p, "holm")`.
+
+# Part 8: Robustness checks
+
+## 8.1 M10 set, one table
+
+```{r rob-models}
+winsor <- function(x, p = params$winsor_p) pmin(pmax(x, quantile(x, p, na.rm = TRUE)), quantile(x, 1 - p, na.rm = TRUE))
+data <- data %>% mutate(flood_w = winsor(flood_exposure), drought_w = winsor(drought_exposure))
+ctrl_l1 <- c("AFS", "ED", "Urb", "PA", "L1_AIR", "L1_fert_ha", "L1_mach_ha")
+
+M10a <- feols(mk("ln_output", exposures), data = data, vcov = ~Province)                    # alt. outcome
+M10b <- feols(mk("ln_yield", exposures, c(ctrl, "gdp_pc")), data = data, vcov = ~Province)  # + GDP per capita
+M10c1 <- feols(mk("ln_yield", "flood_exposure"),   data = data, vcov = ~Province)
+M10c2 <- feols(mk("ln_yield", "drought_exposure"), data = data, vcov = ~Province)
+M10d <- M2                                                                                    # alt. exposure
+M10e <- feols(mk("ln_yield", exposures, ctrl_l1), data = data, vcov = ~Province)            # lagged controls
+M10w <- feols(mk("ln_yield", c("flood_w", "drought_w")), data = data, vcov = ~Province)     # winsorised
+M10dk <- feols(mk("ln_yield", exposures), data = data, panel.id = ~Province + Year, vcov = "DK")  # Driscoll-Kraay
+
+rob_list <- list(Baseline = M1, `ln(output)` = M10a, `+ GDP pc` = M10b, `Flood only` = M10c1,
+                 `Drought only` = M10c2, `Alt. exposure` = M10d, `Lagged controls` = M10e,
+                 Winsorised = M10w, `Driscoll-Kraay` = M10dk)
+etable(rob_list, dict = dict, digits = 3, fitstat = ~ n + wr2, keep = c("[Ff]lood", "[Dd]rought"))   # regex must match the dict labels
+writeLines(capture.output(etable(rob_list, dict = dict, digits = 4)), out("Part8_Robustness.txt"))
+```
+
+Driscoll-Kraay allows dependence across provinces in the same year, but it is an asymptotic-in-T method and T = 12 is short: use it as a sensitivity check, not as the main inference.
+
+## 8.2 Same estimation sample
+
+```{r rob-common}
+common_vars <- c("ln_yield", exposures, ctrl, "gdp_pc")
+common <- data[complete.cases(data[, common_vars]), ]
+M1_common  <- feols(mk("ln_yield", exposures), data = common, vcov = ~Province)
+M10b_common <- feols(mk("ln_yield", exposures, c(ctrl, "gdp_pc")), data = common, vcov = ~Province)
+etable(M1_common, M10b_common, headers = c("Baseline (common)", "+ GDP pc (common)"), dict = dict, digits = 3)
+```
+
+## 8.3 Leave-one-year-out (12 re-estimations)
+
+```{r loyo}
+loyo <- bind_rows(lapply(sort(unique(data$Year)), function(yy) {
+  m <- feols(mk("ln_yield", exposures), data = filter(data, Year != yy), vcov = ~Province)
+  cbind(dropped = yy, tidy_fe(m, exposures))
+}))
+ggplot(loyo, aes(factor(dropped), est)) + geom_pointrange(aes(ymin = lo, ymax = hi)) +
+  geom_hline(yintercept = 0, linetype = 2) + facet_wrap(~term, scales = "free_y", ncol = 1) +
+  labs(x = "Year dropped", y = "Coefficient (95% CI)")
+loyo %>% group_by(term) %>% summarise(min = min(est), max = max(est), share_p_lt_05 = mean(p < .05))
+```
+
+## 8.4 Leave-one-province-out (31 re-estimations)
+
+```{r lopo}
+lopo <- bind_rows(lapply(sort(unique(data$Province)), function(pp) {
+  m <- feols(mk("ln_yield", exposures), data = filter(data, Province != pp), vcov = ~Province)
+  cbind(dropped = pp, tidy_fe(m, exposures))
+}))
+base_est <- setNames(tidy_fe(M1, exposures)$est, exposures)
+kable(lopo %>% group_by(term) %>%
+        summarise(min = min(est), max = max(est), sign_flips = sum(sign(est) != sign(base_est[term[1]])),
+                  share_p_lt_05 = mean(p < .05)), digits = 4)
+kable(lopo %>% group_by(term) %>% slice_max(abs(est - base_est[term[1]]), n = 3) %>%
+        select(term, dropped, est, p), digits = 4, caption = "Most influential provinces")
+write.csv(loyo, out("Part8_LeaveOneYearOut.csv"), row.names = FALSE)
+write.csv(lopo, out("Part8_LeaveOneProvinceOut.csv"), row.names = FALSE)
+```
+
+Decision rule: if signs and significance survive these checks, call the result robust. If significance only disappears under Driscoll-Kraay, bootstrap or influential-province removal, report "sign stable, precision lower".
+
+# Part 9: Province exposure ranking and model-based vulnerability
+
+## 9.1 Average exposure ranking (your Part 11)
+
+```{r rank-exposure}
+prov <- data %>% group_by(Province, region, zone) %>%
+  summarise(flood_bar = mean(flood_exposure), drought_bar = mean(drought_exposure),
+            irr_c_bar = mean(irrigation_c), air_c_bar = mean(AIR_c), .groups = "drop") %>%
+  mutate(rank_flood = rank(-flood_bar), rank_drought = rank(-drought_bar),
+         combined = flood_bar + drought_bar, rank_combined = rank(-combined))
+kable(arrange(prov, rank_combined), digits = 2)
+write.csv(prov, out("Part9_Exposure_Ranking.csv"), row.names = FALSE)
+cat("Spearman correlation between flood and drought average exposure:",
+    round(cor(prov$flood_bar, prov$drought_bar, method = "spearman"), 3), "\n")
+```
+
+## 9.2 Expected percentage yield loss from the fitted model
+
+Loss for province $i$ is exposure x effect: $L_i=\max(-ME_{f,i},0)\,\overline{flood}_i+\max(-ME_{d,i},0)\,\overline{drought}_i$, where $ME$ comes from M1 (same for all provinces), from M4a (irrigated-area interaction) or from **M4b at the province's own average AIR (irrigation rate)**. M4b is the primary version because AIR is the moderator that is significant (drought x AIR p < 0.001); the irrigated-area interactions in M4a are essentially zero, so M4a ranks provinces almost exactly like M1. Percent yield loss $=100(1-e^{-L_i})$. This is a **structural vulnerability** measure, not a forecast.
+
+```{r rank-model}
+bf_a <- int_name(coef(M4a), "flood_exposure",   "irrigation_c")
+bd_a <- int_name(coef(M4a), "drought_exposure", "irrigation_c")
+bf_b <- int_name(coef(M4b), "flood_exposure",   "AIR_c")
+bd_b <- int_name(coef(M4b), "drought_exposure", "AIR_c")
+
+loss_gen <- function(me_f, me_d)
+  100 * (1 - exp(-(pmax(-me_f, 0) * prov$flood_bar + pmax(-me_d, 0) * prov$drought_bar)))
+loss_M1  <- function(b) loss_gen(b["flood_exposure"], b["drought_exposure"])
+loss_M4a <- function(b) loss_gen(b["flood_exposure"] + b[bf_a] * prov$irr_c_bar,
+                                 b["drought_exposure"] + b[bd_a] * prov$irr_c_bar)
+loss_M4b <- function(b) loss_gen(b["flood_exposure"] + b[bf_b] * prov$air_c_bar,
+                                 b["drought_exposure"] + b[bd_b] * prov$air_c_bar)
+
+# ties.method = "min": provinces with zero expected loss share the same rank
+rank_ci <- function(model, lossfun) {
+  draws <- MASS::mvrnorm(params$n_draw, mu = coef(model), Sigma = vcov(model))
+  sims  <- sapply(seq_len(nrow(draws)), function(k) lossfun(draws[k, ]))
+  ci <- t(apply(apply(-sims, 2, rank, ties.method = "min"), 1, quantile, c(.05, .5, .95)))
+  colnames(ci) <- c("rank_p05", "rank_median", "rank_p95"); ci
+}
+
+risk <- cbind(prov[, c("Province", "region", "flood_bar", "drought_bar", "air_c_bar")],
+              pct_loss_M1  = loss_M1(coef(M1)),
+              pct_loss_M4a = loss_M4a(coef(M4a)),
+              pct_loss_M4b = loss_M4b(coef(M4b)))
+risk$AIR_mean <- risk$air_c_bar + air_mean
+risk$rank_M1  <- rank(-risk$pct_loss_M1,  ties.method = "min")
+risk$rank_M4a <- rank(-risk$pct_loss_M4a, ties.method = "min")
+risk$rank_M4b <- rank(-risk$pct_loss_M4b, ties.method = "min")
+risk <- cbind(risk, rank_ci(M4b, loss_M4b))          # same row order as prov
+kable(arrange(risk, rank_M4b)[, c("Province", "region", "drought_bar", "AIR_mean", "pct_loss_M4b",
+                                   "rank_M4b", "rank_p05", "rank_p95", "pct_loss_M1", "rank_M1")], digits = 2,
+      caption = "Expected % yield loss (M4b, AIR model) with 90% rank interval; M1 shown for comparison")
+write.csv(arrange(risk, rank_M4b), out("Part9_Risk_Ranking.csv"), row.names = FALSE)
+
+risk %>% mutate(Province = reorder(Province, pct_loss_M4b)) %>%
+  ggplot(aes(Province, pct_loss_M4b, fill = region)) + geom_col() + coord_flip() +
+  labs(x = NULL, y = "Expected yield loss (%)", fill = NULL,
+       title = "Model-based vulnerability to floods and droughts (AIR model)")
+```
+
+If many rank intervals overlap, only the top and bottom groups are reliably separated; present tiers (high / medium / low) rather than exact ranks. A province with a positive estimated marginal effect (an apparent "gain") is floored at zero, which is why provinces with very high AIR all have zero expected loss.
+
+# Part 10: Spatial extension — autocorrelation and spatial panel models
+
+TWFE with province-clustered standard errors assumes provinces are independent after year effects. Neighbouring provinces share weather systems, so we test (a) exposure and (b) the **TWFE residuals**. Province centroids are approximate (degrees) and used for k-nearest-neighbour weights, so no shapefile download is needed (Hainan, an island, still gets neighbours).
+
+```{r weights}
+norm_key <- function(x) tolower(gsub("[^A-Za-z]", "", x))
+coords <- data.frame(
+  key = c("beijing","tianjin","hebei","shanxi","innermongolia","liaoning","jilin","heilongjiang","shanghai",
+          "jiangsu","zhejiang","anhui","fujian","jiangxi","shandong","henan","hubei","hunan","guangdong",
+          "guangxi","hainan","chongqing","sichuan","guizhou","yunnan","tibet","shaanxi","gansu","qinghai",
+          "ningxia","xinjiang"),
+  lon = c(116.4,117.2,114.5,112.3,111.7,122.6,125.3,127.8,121.5,119.8,120.1,117.2,118.0,115.7,118.1,113.7,
+          112.3,111.7,113.4,108.3,109.8,107.9,102.7,106.8,101.5,88.4,108.9,103.8,96.0,106.1,85.0),
+  lat = c(40.2,39.3,38.0,37.6,42.2,41.3,43.7,47.0,31.2,33.0,29.2,31.9,26.0,27.6,36.3,34.0,31.0,27.6,23.1,
+          23.8,19.2,30.1,30.1,26.8,25.0,31.7,35.2,36.1,35.5,37.3,41.1))
+coords <- coords %>% inner_join(distinct(data, Province) %>% mutate(key = norm_key(Province)), by = "key") %>%
+  arrange(Province)
+if (nrow(coords) != G) stop("Unmatched provinces: ",
+  paste(setdiff(norm_key(unique(data$Province)), coords$key), collapse = ", "))
+prov_order <- coords$Province                         # one fixed order for every spatial object
+
+make_lw <- function(k) nb2listw(make.sym.nb(knn2nb(knearneigh(as.matrix(coords[, c("lon", "lat")]),
+                                                               k = k, longlat = TRUE))), style = "W")
+lw <- make_lw(params$k_nn)
+
+moran_perm <- function(v, lw, nsim = params$n_perm) {
+  if (anyNA(v)) return(data.frame(I = NA, expected = NA, p_perm = NA))
+  mc <- moran.mc(v, lw, nsim = nsim, zero.policy = TRUE, alternative = "greater")
+  data.frame(I = unname(mc$statistic), expected = -1 / (length(v) - 1), p_perm = mc$p.value)
+}
+by_prov <- function(d, col) as.numeric(tapply(d[[col]], d$Province, mean, na.rm = TRUE)[prov_order])
+
+# Panel Moran's I for TWFE RESIDUALS. IMPORTANT: with province fixed effects every province's mean residual is exactly zero,
+# so Moran's I on "province-average residuals" tests floating-point noise and must NOT be used. Use the year-by-year
+# statistics and this pooled statistic instead. U is a (years x provinces) matrix in prov_order.
+resid_matrix <- function(d, u) {
+  d$u <- u
+  M <- tapply(d$u, list(d$Year, d$Province), mean)[, prov_order, drop = FALSE]
+  M
+}
+moran_panel <- function(U, lw, nsim = params$n_perm) {
+  W  <- listw2mat(lw); n <- ncol(U); S0 <- sum(W)
+  Z  <- U - rowMeans(U)                                   # centre within each year
+  stat <- function(Zm) n / S0 * sum((Zm %*% t(W)) * Zm) / sum(Zm^2)
+  I  <- stat(Z)
+  # the SAME province relabelling is applied in every year, so each province's own time series (and its serial
+  # correlation) stays intact; only the spatial arrangement is randomised
+  sims <- replicate(nsim, stat(Z[, sample.int(n), drop = FALSE]))
+  data.frame(I = I, expected = -1 / (n - 1), p_perm = (1 + sum(sims >= I)) / (nsim + 1))
+}
+```
+
+## 10.1 Exposure and outcome (province averages)
+
+```{r moran-exposure}
+kable(bind_rows(lapply(c("flood_exposure", "drought_exposure", "ln_yield"), function(v)
+  cbind(variable = v, moran_perm(by_prov(data, v), lw)))), digits = 3)
+```
+
+## 10.2 TWFE residuals (the important test)
+
+Residuals from a model with province fixed effects average exactly zero within each province, so a Moran's I on *province-average* residuals (as in the first version of this file) is meaningless. The valid tests use the variation **within each year** (31 residuals per year, standard deviation about 0.034) and the pooled panel.
+
+```{r moran-resid}
+d_used <- used_data(M1, data)
+stopifnot(nrow(d_used) == length(resid(M1)))
+cat("Largest absolute province-mean residual (should be ~1e-16):",
+    format(max(abs(tapply(resid(M1), d_used$Province, mean))), digits = 3), "\n")
+U1 <- resid_matrix(d_used, resid(M1))
+
+# (a) year by year: 31 residuals per year
+moran_year <- bind_rows(lapply(seq_len(nrow(U1)), function(i)
+  cbind(Year = as.integer(rownames(U1)[i]), moran_perm(U1[i, ], lw))))
+kable(moran_year, digits = 3, caption = "Moran's I of M1 residuals, by year")
+cat("Years with significant (p < .05) positive residual autocorrelation:",
+    sum(moran_year$p_perm < .05, na.rm = TRUE), "of", nrow(moran_year),
+    "| years with a positive statistic:", sum(moran_year$I > moran_year$expected), "\n")
+
+# (b) pooled over all 372 residuals, permuting provinces jointly across years
+kable(bind_rows(lapply(c(3, 4, 5), function(k) cbind(k = k, moran_panel(U1, make_lw(k))))),
+      digits = 3, caption = "Pooled panel Moran's I of M1 residuals; k = number of nearest neighbours")
+write.csv(moran_year, out("Part10_Moran_Residuals_By_Year.csv"), row.names = FALSE)
+```
+
+## 10.3 Local Moran (LISA)
+
+Local Moran statistics are not reported for residuals: they would require a single residual per province, and the province-average residual is zero by construction. If a local analysis is wanted, run `localmoran()` on a single year's residuals, or on the province averages of the *raw* variables (flood, drought, ln_yield) from Part 10.1.
+
+If the pooled residual Moran's I is significant: say province-clustered SEs may be too small, lean on the Driscoll-Kraay and bootstrap results in Part 8 and on the spatial regressions of Part 10.4, and keep the conclusion at "sign stable, precision lower".
+
+## 10.4 Spatial regression models (SLX, SAR, SEM, SDM)
+
+Moran's I only *diagnoses* spatial dependence. This part builds spatial structure into the regression itself, with the same weights `lw` (four nearest neighbours, row-standardised), province and year fixed effects and the controls of M1:
+
+* **SLX** (spatial lag of X): adds the neighbours' average flood and drought exposure as regressors. Estimated by least squares in `fixest`, so it keeps **province-clustered standard errors** and t(G-1) inference. This is the model used for inference on spillovers.
+* **SAR** (spatial lag of y), **SEM** (spatial error) and **SDM** (spatial Durbin = SAR + neighbours' exposure): estimated by maximum likelihood with `splm`. Their standard errors assume **independent errors**, so they are *not* clustered and are much smaller than the clustered ones. Use them for the spatial parameters and to check that the own-province coefficients stay put; do **not** use their p-values to claim that the exposure coefficients are significant.
+
+```{r slx}
+slx_fit <- function(k) {
+  lwk <- make_lw(k)
+  d   <- data                                   # sorted by Province then Year, so within a year the rows follow prov_order
+  for (v in exposures) d[[paste0("W_", v)]] <- ave(d[[v]], d$Year, FUN = function(x) lag.listw(lwk, x))
+  m <- feols(ln_yield ~ flood_exposure + drought_exposure + W_flood_exposure + W_drought_exposure +
+               AFS + ED + Urb + PA + AIR + fert_ha + mach_ha | Province + Year, data = d, vcov = ~Province)
+  list(model = m, data = d)
+}
+slx <- lapply(c(k3 = 3, k4 = params$k_nn, k5 = 5), slx_fit)
+sp_terms <- c("flood_exposure", "drought_exposure", "W_flood_exposure", "W_drought_exposure")
+
+slx_tab <- bind_rows(lapply(names(slx), function(nm) cbind(weights = nm, tidy_fe(slx[[nm]]$model, sp_terms))))
+kable(slx_tab[, c("weights", "term", "est", "se", "p", "lo", "hi")], digits = 5,
+      caption = "SLX: own and neighbours' exposure (province-clustered SE, t(G-1)); k3/k4/k5 = number of neighbours")
+
+slx_test <- bind_rows(lapply(names(slx), function(nm) {
+  m  <- slx[[nm]]$model
+  jt <- joint_wald(m, c("W_flood_exposure", "W_drought_exposure"))
+  cd <- cum_effect(m, "drought_exposure", "W_drought_exposure")
+  cf <- cum_effect(m, "flood_exposure",   "W_flood_exposure")
+  data.frame(weights = nm,
+             test    = c("joint: both spillover terms = 0", "total drought (own + neighbours)", "total flood (own + neighbours)"),
+             effect  = c(NA, cd$effect, cf$effect), se = c(NA, cd$se, cf$se),
+             F       = c(jt$F, NA, NA), p = c(jt$p, cd$p, cf$p))
+}))
+kable(slx_test, digits = 5, caption = "SLX: joint spillover test and total (own + neighbour) effects")
+
+# residual spatial dependence after adding the spillover terms (pooled panel statistic; NOT province averages)
+m4 <- slx$k4$model; d4 <- used_data(m4, slx$k4$data); stopifnot(nrow(d4) == length(resid(m4)))
+U4 <- resid_matrix(d4, resid(m4))
+cat("Pooled Moran's I of SLX residuals (k = 3, 4, 5):\n")
+print(bind_rows(lapply(c(3, 4, 5), function(k) cbind(k = k, moran_panel(U4, make_lw(k))))), row.names = FALSE)
+```
+
+```{r splm, eval=requireNamespace("splm", quietly = TRUE)}
+# install.packages("splm")   # maximum-likelihood spatial panel models; errors below are caught so the knit continues
+library(splm)
+fml_sp <- ln_yield ~ flood_exposure + drought_exposure + AFS + ED + Urb + PA + AIR + fert_ha + mach_ha
+sp_fit <- function(f, lag, err)
+  tryCatch(spml(f, data = data, index = c("Province", "Year"), listw = lw, model = "within",
+                effect = "twoways", lag = lag, spatial.error = err),
+           error = function(e) { message("spml failed: ", conditionMessage(e)); NULL })
+
+d_sdm <- slx$k4$data                                  # contains W_flood_exposure and W_drought_exposure for k = k_nn
+fit_sar <- sp_fit(fml_sp, TRUE,  "none")
+fit_sem <- sp_fit(fml_sp, FALSE, "b")
+fit_sdm <- tryCatch(spml(update(fml_sp, . ~ . + W_flood_exposure + W_drought_exposure), data = d_sdm,
+                         index = c("Province", "Year"), listw = lw, model = "within", effect = "twoways",
+                         lag = TRUE, spatial.error = "none"), error = function(e) NULL)
+for (nm in c("fit_sar", "fit_sem", "fit_sdm")) {
+  f <- get(nm)
+  if (!is.null(f)) { cat("\n=====", nm, "(ML; standard errors NOT clustered) =====\n"); print(summary(f)) }
+}
+```
+
+How to read it: (i) the spatial-lag parameter in SAR/SDM and the spatial-error parameter in SEM should be small and insignificant if the outcome and the errors are not spatially dependent; (ii) the coefficient on `drought_exposure` should stay close to M1 (about -0.0009) in every model; (iii) in SLX/SDM, a negative `W_drought_exposure` means that yield is lower where neighbouring provinces face more drought. Check that (iii) survives k = 3, 4 and 5 before leaning on it, and remember that own and neighbour exposure are correlated (Moran's I of drought exposure is about 0.16), which limits precision.
+
+# Part 11: Export for the thesis
+
+```{r export}
+etable(M1, M3b, M4a, M4b, M4c, M4d, dict = dict_lag, digits = 4, fitstat = ~ n + wr2,
+       headers = c("Baseline", "Current + lag", "Irrigation (t)", "AIR (t)", "Machinery (t)", "Fertiliser (t)"),
+       tex = TRUE, file = out("Table_main_models.tex"), replace = TRUE)
+etable(M4b, M4b_lag, M4c, M4c_lag, M4d, M4d_lag, dict = dict_lag, digits = 5, fitstat = ~ n + wr2,
+       headers = c("AIR (t)", "AIR (t-1)", "Machinery (t)", "Machinery (t-1)", "Fertiliser (t)", "Fertiliser (t-1)"),
+       tex = TRUE, file = out("Table_lagged_mitigation_models.tex"), replace = TRUE)
+etable(M5a_dyn, M5b_dyn, M5c_dyn, M5d_dyn, M5e_dyn, dict = dict_lag, digits = 5, fitstat = ~ n + wr2,
+       headers = c("Dyn Irrigation", "Dyn AIR", "Dyn Machinery", "Dyn Fertiliser", "Dyn Mach + AIR"),
+       tex = TRUE, file = out("Table_combined_dynamic_models.tex"), replace = TRUE)
+write.csv(risk, out("Part11_Risk_Table.csv"), row.names = FALSE)
+cat("Files written to", normalizePath(params$output_dir), "\n")
+```
+
+# Session information
+
+```{r session}
+sessionInfo()
+```
